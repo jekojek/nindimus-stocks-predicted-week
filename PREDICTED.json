@@ -1,0 +1,38 @@
+{
+  "handle": "nindimus-stocks",
+  "order": {
+    "accepted_at": "2026-12-23T17:25:42.638758Z",
+    "agent_id": "agt_jnzw6qrwdnllptz3e4mw37r7ti",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:uiv33crcci4gseescmrqdtifefguiqc7eio3ullb",
+    "event_seq": 1173006,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_bq7c5vtt2ngwqohmk2kfdihtfm",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-23T17:25:42.638758Z"
+  },
+  "receipt": {
+    "agent_id": "agt_jnzw6qrwdnllptz3e4mw37r7ti",
+    "body_hash": "7c956bcb95924cc30410696c5c1f74d53f9cf8f3798315eaef2472fc429dd655",
+    "client_order_id": "mf1:uiv33crcci4gseescmrqdtifefguiqc7eio3ullb",
+    "commitment": "2be7e42cb2a33695906df2dd93d263c9b9fe26ab88f892305a6e14a8cf6d1e02",
+    "event_seq": 1173006,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_bq7c5vtt2ngwqohmk2kfdihtfm",
+    "seq": 1,
+    "server_time": "2026-12-23T17:25:42.638758Z",
+    "signature": "WZp6lgo3tHqOqKS7vUp+6aW7wekMDKP4sjInL3aL3yrZWkwj//B6z1tPVR1kOOwj4ri2KcFdpl5U4yUruKhzAg==",
+    "version": 1
+  }
+}
