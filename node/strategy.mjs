@@ -22,7 +22,7 @@ export const DAY_STOP = -0.02;         // flatten + stop for the day
 export const DAY_PROFIT_LOCK = 0.065;  // bank the day, flatten
 export const TRAIL_ARM = 0.05;         // trailing lock arms at +5% day peak
 export const TRAIL_FLOOR = 0.035;      // ...and locks if back to +3.5%
-export const BP_BUFFER = 12000;        // stop buying below this buying power
+export const BP_BUFFER = 2500;         // stop buying below this buying power
 export const OLD_ORDERS = 11;          // accepted orders tagged with v1 commit
 export const TAGGED_TARGET = 50;       // new-tag orders planned over 3 sessions
 

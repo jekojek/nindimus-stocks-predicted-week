@@ -70,7 +70,7 @@ distort EMA gaps):
 - **Execution**: orders only inside regular NYSE hours of the Dec 28/29/30
   sessions, 3-minute cycles, tranches of at most $9,000 paper (venue
   opening cap is 25% of equity; volume-cap refusals retry at the venue's
-  `max_qty`), buys halt when buying power falls under a $12,000 buffer so
+  `max_qty`), buys halt when buying power falls under a $2,500 buffer so
   the venue's own margin maths — not a guessed requirement — sets the real
   gross cap and a liquidation cannot be forced. Legacy v1 positions are
   sold first, under the new commit tag, before any v2 buying. Every race
@@ -86,7 +86,7 @@ distort EMA gaps):
 | Unit tests | `node node/test.mjs` (offline) | 13 passed: day stop/profit/trailing locks, bull & bear target building, regime dropping, counter-tape halving, buy gate, sell chunking, tagged-gate maths (48 minimum), signal sign |
 | Dry run | `BOT_DRY_RUN=1 BOT_ONCE=1 node node/bot.mjs` against the live account + Yahoo feed | equity $100,324.52 paper, buying power $141,623.18 with v1 positions still on; 10 legacy sell orders + 6 first-cycle buys planned, none placed; gross target 197% (TQQQ 55%, UPRO 54%, FNGU 39%, LABU 27%, TECL 20%, NVDQ 3% hedge) |
 | Instruments | venue instrument list paginated in full (2,686 stock symbols) | every sleeve symbol above is present and active on predicted.gg |
-| Margin | live account read | initial requirement 50% and maintenance 25% on the v1 basket; leveraged-ETF requirement is not published per symbol, so the bot self-limits on live buying power with a $12,000 buffer instead of assuming a number |
+| Margin | live account read | initial requirement 50% and maintenance 25% on the v1 basket; leveraged-ETF requirement is not published per symbol, so the bot self-limits on live buying power with a $2,500 buffer instead of assuming a number (buying power falls about 1.5x notional bought at a 50% initial requirement, so a larger buffer would cap gross near 125% and defeat the version's purpose; maintenance at 25% of long market value stays far below equity at the -2% daily stop) |
 | Simulation | close-to-close replay, Aug 21–Dec 24 2026, signal from prior close, 87 sessions, avg gross 209% | uncapped mean −0.11%/day, sd 9.67%, median −0.66%; 15/87 days ≥ +6.35%, 37/87 days ≤ −2%; with an optimistic bracket cap (−2%/+6.5%) mean +1.05%/day; 0/85 three-day windows averaged +6.35%/day. Indicative only: the live bot also uses intraday prices and the buy gate, which the replay does not |
 | Bind receipt | `node/bind.mjs` far-below-touch resting limit with the deterministic `mf1:` nonce | `PREDICTED.json` at repo root, signed receipt, unchanged from v1 |
 | Sandbox entrypoint | `main.ts` copies `PREDICTED.json` to `/output` (no network, no secrets) | byte-identical copy, exit 0 |

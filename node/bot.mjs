@@ -17,7 +17,7 @@
 // Execution guards: orders only inside regular NYSE hours of the Dec
 // 28/29/30 sessions, tranches of at most $9,000 paper (venue opening cap
 // is 25% of equity; volume cap retries at the venue's max_qty), buys stop
-// when buying power falls under a $12,000 buffer so margin requirement —
+// when buying power falls under a $2,500 buffer so margin requirement —
 // whatever the venue charges leveraged ETFs — can never force a
 // liquidation, and every race order is tagged mf1.<commit8>.<n> with a
 // persisted sequence. Legacy v1 positions are sold first, with the new
@@ -308,7 +308,7 @@ async function cycle() {
     const notional = Math.min(delta, MAX_ORDER_NOTIONAL, equity * 0.24);
     try {
       await placeOrderSafe({ symbol, side: 'buy', notional: notional.toFixed(2) });
-      buyingPower -= notional; // conservative local estimate until next cycle
+      buyingPower -= notional * 1.5; // BP falls ~1.5x notional at 50% initial req
     } catch (err) { log('buy_error', { symbol, message: err.message }); }
   }
   saveState(state);
