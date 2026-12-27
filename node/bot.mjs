@@ -1,71 +1,56 @@
-// Nindimus Stocks — conservative MPPM(gamma=10) US equities paper-trading bot
-// for make.fun predicted-stocks-week-01 (predicted.gg, paper only, no real money).
+// Nindimus Stocks v2 — leveraged-ETF bracket basket for the last three
+// sessions of make.fun predicted-stocks-week-01 (predicted.gg, paper only,
+// no real money, no deposit).
 //
-// Strategy, in one paragraph: long-only diversified basket of liquid ETFs and
-// mega-caps (SPY, QQQ, GLD as low-volatility ballast, BRK.B, JPM, XOM, AAPL,
-// MSFT). Each symbol gets a trend score from Yahoo Finance daily closes
-// (EMA10/EMA30 gap, 5-day and 20-day momentum; predicted.gg serves no quotes
-// by design, so the feed is external). Target weights tilt with the score
-// around a modest base allocation — dip-buying a mild downtrend, pressing a
-// confirmed uptrend, near-zero in a strong downtrend — scaled down when
-// realised 20-day volatility is high, because MPPM(gamma=10) punishes
-// variance roughly as mu - 4.5*sigma^2 per daily split. Gross exposure is
-// capped near 45% of equity so a normal -1% market day costs about -0.4%.
-// Risk brakes: a position down 4% from cost is cut and cooled down, equity
-// drawdown past -1.5% halves targets and past -2.5% stops new buys, a
-// profit lock banks a strong week (+0.70%, or a +0.50% peak retraced to
-// +0.25%) into cash instead of giving it back to variance, and everything
-// is flattened on the final session (Dec 30) well before the close so the
-// last split ends in cash. Orders only go out inside regular NYSE hours,
-// are staged in tranches of at most $6,000 paper, and every race order is
-// tagged client_order_id = mf1.<commit8>.<n>.
+// v1 was a conservative 45%-gross basket; after two sessions it held
+// +0.35% and rank 287 while 3x-ETF entries held +29%. v2 is the deliberate
+// reach version, resubmitted as its own commit before it trades: roughly
+// 210% notional across ten 3x bull/bear sleeves (QQQ/SPY/SMH/XLK/NVDA/
+// XLF/XBI/IWM/GDX/FXI underlyings), direction and weight from each
+// underlying's EMA10/30 trend and 5/20-day momentum on Yahoo Finance daily
+// closes (predicted.gg serves no quotes by design). Every session is a
+// bracket: hard stop at -2% of day-start equity, profit lock at +6.5%,
+// trailing lock from a +5% peak back to +3.5%, and a full flatten before
+// every close — leveraged ETFs are never held overnight. The final
+// session (Dec 30) flattens from 15:20 ET so the last split ends in cash.
+//
+// Execution guards: orders only inside regular NYSE hours of the Dec
+// 28/29/30 sessions, tranches of at most $9,000 paper (venue opening cap
+// is 25% of equity; volume cap retries at the venue's max_qty), buys stop
+// when buying power falls under a $12,000 buffer so margin requirement —
+// whatever the venue charges leveraged ETFs — can never force a
+// liquidation, and every race order is tagged mf1.<commit8>.<n> with a
+// persisted sequence. Legacy v1 positions are sold first, with the new
+// tag, before any v2 buying.
 //
 // Environment (never commit keys):
 //   CT_API_KEY            predicted.gg agent API key (or PREDICTED_SECRET_FILE)
 //   PREDICTED_SECRET_FILE JSON file holding {"api_key": "..."} (local only)
 //   RACE_COMMIT8          first 8 hex chars of the submitted commit SHA
-//   POLL_SEC              seconds between cycles, default 600
-//   BOT_STATE             state file path, default ./bot-state.json
+//   POLL_SEC              seconds between cycles, default 180
+//   BOT_STATE             state file path, default ./bot-state-v2.json
 //   BOT_DRY_RUN           "1" = read everything, print orders, place none
 //   BOT_ONCE              "1" = one cycle then exit
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import {
+  SLEEVES, TRADE_SYMBOLS, MAX_ORDER_NOTIONAL, MIN_TRADE_NOTIONAL,
+  BP_BUFFER, scoreAsset, buildTargets, dayAction, chunkCount, buyGate,
+} from './strategy.mjs';
 
 const API = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
-const POLL_SEC = Math.max(60, Number(process.env.POLL_SEC || 600));
-const STATE_PATH = process.env.BOT_STATE || './bot-state.json';
+const POLL_SEC = Math.max(60, Number(process.env.POLL_SEC || 180));
+const STATE_PATH = process.env.BOT_STATE || './bot-state-v2.json';
 const DRY_RUN = process.env.BOT_DRY_RUN === '1';
 const ONCE = process.env.BOT_ONCE === '1';
-const GROSS_CAP = 0.45;                   // max fraction of equity invested
-const MAX_ORDER_NOTIONAL = 6000;          // staged entries, USD paper
-const MIN_TRADE_NOTIONAL = 600;           // ignore smaller deltas (fee churn)
-const POSITION_STOP = -0.04;              // cut a position down 4% from cost
-const PROFIT_LOCK = 0.0070;               // bank +0.70% for the week, sit in cash
-const TRAIL_PEAK = 0.0050;                // arm trailing lock at +0.50% peak
-const TRAIL_FLOOR = 0.0025;               // ...and lock if it retraces to +0.25%
 
-// NYSE sessions (America/New_York): Dec 23, 24 (early close 13:00), 28, 29, 30.
-// Final flatten starts 40 minutes before the Dec 30 close.
+// Remaining NYSE sessions (America/New_York). Daily flatten starts 25
+// minutes before the close; the final session flattens from 15:20 ET.
 const SESSIONS = [
-  { date: '2026-12-23', openMin: 9 * 60 + 30, closeMin: 16 * 60 },
-  { date: '2026-12-24', openMin: 9 * 60 + 30, closeMin: 13 * 60 },
-  { date: '2026-12-28', openMin: 9 * 60 + 30, closeMin: 16 * 60 },
-  { date: '2026-12-29', openMin: 9 * 60 + 30, closeMin: 16 * 60 },
-  { date: '2026-12-30', openMin: 9 * 60 + 30, closeMin: 16 * 60 },
+  { date: '2026-12-28', openMin: 9 * 60 + 30, closeMin: 16 * 60, flattenMin: 15 * 60 + 35 },
+  { date: '2026-12-29', openMin: 9 * 60 + 30, closeMin: 16 * 60, flattenMin: 15 * 60 + 35 },
+  { date: '2026-12-30', openMin: 9 * 60 + 30, closeMin: 16 * 60, flattenMin: 15 * 60 + 20 },
 ];
-const FINAL_FLATTEN = { date: '2026-12-30', fromMin: 15 * 60 + 20 };
-
-// venue symbol -> { yahoo symbol, weight cap }
-const UNIVERSE = {
-  'SPY':   { yahoo: 'SPY',   cap: 0.13 },
-  'QQQ':   { yahoo: 'QQQ',   cap: 0.09 },
-  'GLD':   { yahoo: 'GLD',   cap: 0.10 },
-  'BRK.B': { yahoo: 'BRK-B', cap: 0.07 },
-  'JPM':   { yahoo: 'JPM',   cap: 0.05 },
-  'XOM':   { yahoo: 'XOM',   cap: 0.05 },
-  'AAPL':  { yahoo: 'AAPL',  cap: 0.05 },
-  'MSFT':  { yahoo: 'MSFT',  cap: 0.05 },
-};
 
 function apiKey() {
   if (process.env.CT_API_KEY) return process.env.CT_API_KEY.trim();
@@ -81,17 +66,19 @@ function loadState() {
   if (existsSync(STATE_PATH)) {
     try { return JSON.parse(readFileSync(STATE_PATH, 'utf8')); } catch { /* fall through */ }
   }
-  return { seq: 0, startEquity: null, peakEquity: null, ordersPlaced: 0,
-           cooldownUntil: {}, flattenDone: false, profitLocked: false };
+  return { seq: 0, ordersPlaced: 0, dayDate: null, dayStartEquity: null,
+           dayPeakEquity: null, dayDone: null, legacySold: false };
 }
-function saveState(state) { writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + '\n'); }
+function saveState(state) {
+  if (DRY_RUN) return; // a dry run never consumes sequence numbers
+  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + '\n');
+}
 const state = loadState();
 
 function log(event, fields = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...fields }));
 }
 
-// Current wall-clock in America/New_York as { date: 'YYYY-MM-DD', minutes }.
 function nyNow() {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -105,10 +92,8 @@ function nyNow() {
 function sessionNow() {
   const ny = nyNow();
   const s = SESSIONS.find((x) => x.date === ny.date);
-  if (!s) return { ny, open: false, reason: 'no_session_today' };
-  // Trade 5 minutes after the open (avoid opening auction noise) until
-  // 10 minutes before the close.
-  const open = ny.minutes >= s.openMin + 5 && ny.minutes <= s.closeMin - 10;
+  if (!s) return { ny, open: false, reason: 'no_session_today', session: null };
+  const open = ny.minutes >= s.openMin + 5 && ny.minutes <= s.closeMin - 5;
   return { ny, open, reason: open ? 'in_session' : 'outside_hours', session: s };
 }
 
@@ -125,8 +110,8 @@ async function venue(path, init = {}) {
   return JSON.parse(text);
 }
 
-// Daily closes (last ~3 months, today's bar is the live partial bar) plus the
-// regular-market price, from Yahoo Finance's public chart endpoint.
+// Daily closes (last ~3 months; today's bar tracks the live price) from
+// Yahoo Finance's public chart endpoint.
 async function yahooDaily(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=3mo`;
   const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'Mozilla/5.0' } });
@@ -136,33 +121,8 @@ async function yahooDaily(symbol) {
   const closes = (result?.indicators?.quote?.[0]?.close || []).filter((v) => v > 0);
   const last = Number(result?.meta?.regularMarketPrice) || closes[closes.length - 1];
   if (closes.length < 35 || !(last > 0)) throw new Error(`Yahoo short history ${symbol}: ${closes.length}`);
-  closes[closes.length - 1] = last; // today's bar tracks the live price
-  return { closes, last };
-}
-
-function ema(values, period) {
-  const k = 2 / (period + 1);
-  let out = values[0];
-  for (const v of values.slice(1)) out = v * k + out * (1 - k);
-  return out;
-}
-const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-
-// Trend score in [-1, 1] plus 20-day realised daily volatility.
-function scoreAsset(closes) {
-  const n = closes.length;
-  const last = closes[n - 1];
-  const trend = ema(closes, 10) / ema(closes, 30) - 1;
-  const mom5 = last / closes[n - 6] - 1;
-  const mom20 = last / closes[n - 21] - 1;
-  const rets = [];
-  for (let i = n - 20; i < n; i++) rets.push(Math.log(closes[i] / closes[i - 1]));
-  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
-  const volDay = Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length);
-  const score = 0.45 * Math.tanh(trend / 0.008)
-              + 0.30 * Math.tanh(mom20 / 0.04)
-              + 0.25 * Math.tanh(mom5 / 0.015);
-  return { score, trend, mom5, mom20, volDay, last };
+  closes[closes.length - 1] = last;
+  return closes;
 }
 
 async function placeOrder(order) {
@@ -182,10 +142,8 @@ async function placeOrder(order) {
   return accepted;
 }
 
-// The venue may cap an order at a share of recent traded volume
-// (422 order_refused / volume_cap, with details.max_qty). Retry once at
-// exactly that size instead of losing the whole cycle, and never let one
-// symbol's refusal block the others.
+// Venue volume cap: 422 order_refused / volume_cap with details.max_qty.
+// Retry once at exactly that size; never let one symbol block the others.
 async function placeOrderSafe(order) {
   try {
     return await placeOrder(order);
@@ -205,134 +163,160 @@ function fmtQty(q) {
   return q.toFixed(8).replace(/\.?0+$/, '');
 }
 
+// Sell a whole position in staged chunks of at most MAX_ORDER_NOTIONAL.
+async function sellPosition(symbol, pos) {
+  const qty = Number(pos.qty);
+  const mark = Number(pos.mark_price);
+  const value = qty * mark;
+  const chunks = chunkCount(value);
+  for (let i = 0; i < chunks; i++) {
+    const chunkQty = i === chunks - 1
+      ? qty - (qty / chunks) * (chunks - 1)
+      : qty / chunks;
+    if (!(chunkQty > 0)) continue;
+    await placeOrderSafe({ symbol, side: 'sell', qty: fmtQty(chunkQty) });
+  }
+  return chunks;
+}
+
+async function flattenAll(positions, why) {
+  let orders = 0;
+  for (const [symbol, p] of positions) {
+    if (Number(p.qty) > 0) {
+      try { orders += await sellPosition(symbol, p); }
+      catch (err) { log('flatten_error', { symbol, message: err.message }); }
+    }
+  }
+  log('flatten_done', { why, orders, ordersPlaced: state.ordersPlaced });
+  return orders;
+}
+
 async function cycle() {
-  const now = Date.now();
   const sess = sessionNow();
-  const [account, posList] = await Promise.all([venue('/v1/account'), venue('/v1/positions')]);
-  const equity = Number(account.equity);
+  let [account, posList] = await Promise.all([venue('/v1/account'), venue('/v1/positions')]);
+  let equity = Number(account.equity);
   if (!(equity > 0)) throw new Error('equity unavailable');
-  if (state.startEquity == null) { state.startEquity = equity; state.peakEquity = equity; }
-  state.peakEquity = Math.max(state.peakEquity, equity);
-  const drawdown = equity / state.peakEquity - 1;
-  const positions = new Map((posList.items || []).map((p) => [p.symbol, p]));
-  log('cycle', { equity, drawdown: +drawdown.toFixed(5), ny: sess.ny,
-                 session: sess.reason, positions: [...positions.keys()],
-                 ordersPlaced: state.ordersPlaced, dry: DRY_RUN });
+  let positions = new Map((posList.items || []).map((p) => [p.symbol, p]));
+
+  // Day bookkeeping: first sight of a session date pins day-start equity.
+  const dayDate = sess.session ? sess.ny.date : (DRY_RUN ? 'dry-run' : null);
+  if (dayDate && state.dayDate !== dayDate) {
+    state.dayDate = dayDate;
+    state.dayStartEquity = equity;
+    state.dayPeakEquity = equity;
+    state.dayDone = null;
+    log('day_start', { date: dayDate, equity });
+  }
+  if (state.dayPeakEquity != null) {
+    state.dayPeakEquity = Math.max(state.dayPeakEquity, equity);
+  }
+  const dayGain = state.dayStartEquity ? equity / state.dayStartEquity - 1 : 0;
+  log('cycle', { equity, buyingPower: Number(account.buying_power),
+                 dayGain: +dayGain.toFixed(5), ny: sess.ny, session: sess.reason,
+                 positions: [...positions.keys()], ordersPlaced: state.ordersPlaced,
+                 dayDone: state.dayDone, dry: DRY_RUN });
 
   if (!sess.open && !DRY_RUN) { saveState(state); return; }
 
-  // Profit lock: bank a strong week instead of giving it back to variance.
-  const gain = equity / state.startEquity - 1;
-  const peakGain = state.peakEquity / state.startEquity - 1;
-  if (!state.profitLocked
-      && (gain >= PROFIT_LOCK || (peakGain >= TRAIL_PEAK && gain <= TRAIL_FLOOR))) {
-    state.profitLocked = true;
-    log('profit_lock_armed', { equity, gain: +gain.toFixed(5), peakGain: +peakGain.toFixed(5) });
-  }
-
-  const finalFlatten = sess.ny.date === FINAL_FLATTEN.date
-    && sess.ny.minutes >= FINAL_FLATTEN.fromMin;
-  if (finalFlatten || state.profitLocked) {
-    for (const [symbol, p] of positions) {
-      if (Number(p.qty) > 0) {
-        try { await placeOrderSafe({ symbol, side: 'sell', qty: String(p.qty) }); }
-        catch (err) { log('flatten_error', { symbol, message: err.message }); }
-      }
-    }
-    state.flattenDone = true;
+  // Bracket exits and the daily flatten come before any new buying.
+  const action = dayAction(equity, state.dayStartEquity, state.dayPeakEquity);
+  const flattenTime = sess.session && sess.ny.minutes >= sess.session.flattenMin;
+  if (action || flattenTime || state.dayDone) {
+    if (!state.dayDone) state.dayDone = action || 'flatten';
+    if (positions.size > 0) await flattenAll(positions, state.dayDone);
     saveState(state);
-    log('flatten_done', { equity, finalFlatten, profitLocked: state.profitLocked });
     return;
   }
 
-  // Market data: daily closes + live price per symbol.
+  // Legacy v1 positions are not part of the v2 basket: sell them first
+  // (new tag), then re-read the account so buying power reflects the cash.
+  const legacy = [...positions.entries()].filter(([s]) => !TRADE_SYMBOLS.has(s));
+  if (legacy.length > 0) {
+    for (const [symbol, p] of legacy) {
+      try { await sellPosition(symbol, p); }
+      catch (err) { log('legacy_sell_error', { symbol, message: err.message }); }
+    }
+    state.legacySold = true;
+    for (const [symbol] of legacy) positions.delete(symbol);
+    if (!DRY_RUN) {
+      [account, posList] = await Promise.all([venue('/v1/account'), venue('/v1/positions')]);
+      equity = Number(account.equity);
+      positions = new Map((posList.items || []).map((p) => [p.symbol, p]));
+      log('legacy_sold', { equity, buyingPower: Number(account.buying_power) });
+    }
+  }
+
+  // Signals on the unleveraged underlyings.
   const signals = {};
-  for (const [symbol, cfg] of Object.entries(UNIVERSE)) {
+  for (const sleeve of SLEEVES) {
     try {
-      const { closes } = await yahooDaily(cfg.yahoo);
-      signals[symbol] = scoreAsset(closes);
-    } catch (err) { log('feed_error', { symbol, message: err.message }); }
+      signals[sleeve.signal] = scoreAsset(await yahooDaily(sleeve.signal));
+    } catch (err) { log('feed_error', { symbol: sleeve.signal, message: err.message }); }
   }
   if (Object.keys(signals).length === 0) throw new Error('no market data at all');
 
-  // Target weights: base basket tilted by trend score, vol-scaled,
-  // gross-capped. Drawdown brake: halve past -1.5%, stop buying past -2.5%.
-  const brake = drawdown <= -0.025 ? 0 : drawdown <= -0.015 ? 0.5 : 1;
-  let targets = {};
-  let gross = 0;
-  for (const [symbol, cfg] of Object.entries(UNIVERSE)) {
-    const s = signals[symbol];
-    if (!s) continue;
-    const cooled = (state.cooldownUntil[symbol] || 0) > now;
-    let w = 0;
-    if (!cooled) {
-      const volScale = clamp(0.016 / Math.max(s.volDay, 0.003), 0.35, 1.15);
-      const tilt = clamp(0.75 + 0.75 * s.score, 0.10, 1.15);
-      w = cfg.cap * tilt * volScale * brake;
-    }
-    targets[symbol] = w;
-    gross += w;
-  }
-  if (gross > GROSS_CAP) {
-    for (const symbol of Object.keys(targets)) targets[symbol] *= GROSS_CAP / gross;
-    gross = GROSS_CAP;
-  }
-  log('targets', { gross: +gross.toFixed(4), brake,
-    detail: Object.fromEntries(Object.entries(signals).map(([s, v]) => [s, {
-      score: +v.score.toFixed(3), mom5: +v.mom5.toFixed(4), mom20: +v.mom20.toFixed(4),
-      volDay: +v.volDay.toFixed(4), last: v.last, target: +(targets[s] || 0).toFixed(4) }])) });
+  const { targets, gross } = buildTargets(signals);
+  log('targets', { gross: +gross.toFixed(4),
+    detail: SLEEVES.map((s) => ({
+      signal: s.signal,
+      score: signals[s.signal] ? +signals[s.signal].score.toFixed(3) : null,
+      intraday: signals[s.signal] ? +signals[s.signal].intraday.toFixed(4) : null,
+      trade: signals[s.signal] && Math.abs(signals[s.signal].score) > 0.05
+        ? (signals[s.signal].score > 0 ? s.bull : s.bear) : null,
+    })),
+    weights: Object.fromEntries(Object.entries(targets)
+      .map(([s, w]) => [s, +w.toFixed(4)])) });
 
-  for (const [symbol] of Object.entries(UNIVERSE)) {
-    const s = signals[symbol];
-    if (!s) continue;
+  // Trim positions the targets no longer want (direction flip or sleeve off).
+  for (const [symbol, p] of positions) {
+    if (Number(p.qty) <= 0) continue;
+    const targetValue = (targets[symbol] || 0) * equity;
+    const currentValue = Number(p.qty) * Number(p.mark_price);
+    if (currentValue > targetValue * 1.25 && currentValue - targetValue >= MIN_TRADE_NOTIONAL) {
+      try {
+        if (targetValue <= 0) await sellPosition(symbol, p);
+        else {
+          const sellQty = Number(p.qty) * ((currentValue - targetValue) / currentValue);
+          await placeOrderSafe({ symbol, side: 'sell', qty: fmtQty(sellQty) });
+        }
+      } catch (err) { log('trim_error', { symbol, message: err.message }); }
+    }
+  }
+
+  const gate = buyGate(signals);
+  if (!gate.open) {
+    log('buy_gate_closed', gate);
+    saveState(state);
+    return;
+  }
+
+  // Build toward targets one tranche per symbol per cycle. Buying power is
+  // re-checked from the account snapshot; below the buffer, no new buys —
+  // the venue's own margin maths, not our guess, sets the real gross cap.
+  let buyingPower = Number(account.buying_power);
+  for (const [symbol, weight] of Object.entries(targets)) {
+    const pos = positions.get(symbol);
+    const currentValue = pos ? Number(pos.qty) * Number(pos.mark_price) : 0;
+    const targetValue = weight * equity;
+    const delta = targetValue - currentValue;
+    if (delta < MIN_TRADE_NOTIONAL) continue;
+    if (currentValue >= targetValue * 0.85) continue; // close enough, no churn
+    if (!DRY_RUN && buyingPower < BP_BUFFER) {
+      log('bp_buffer_stop', { symbol, buyingPower });
+      break;
+    }
+    const notional = Math.min(delta, MAX_ORDER_NOTIONAL, equity * 0.24);
     try {
-      const pos = positions.get(symbol);
-      const qty = pos ? Number(pos.qty) : 0;
-      const mark = pos?.mark_price != null ? Number(pos.mark_price) : s.last;
-      const currentValue = qty * mark;
-
-      // Per-position stop: exit fully and cool down for 2 days.
-      if (qty > 0 && pos?.avg_cost != null && mark / Number(pos.avg_cost) - 1 <= POSITION_STOP) {
-        log('position_stop', { symbol, mark, avg_cost: pos.avg_cost });
-        await placeOrderSafe({ symbol, side: 'sell', qty: String(pos.qty) });
-        state.cooldownUntil[symbol] = now + 2 * 24 * 3600 * 1000;
-        saveState(state);
-        continue;
-      }
-
-      const targetValue = (targets[symbol] || 0) * equity;
-      const delta = targetValue - currentValue;
-      if (delta >= MIN_TRADE_NOTIONAL) {
-        const notional = Math.min(delta, MAX_ORDER_NOTIONAL);
-        await placeOrderSafe({ symbol, side: 'buy', notional: notional.toFixed(2) });
-      } else if (delta <= -MIN_TRADE_NOTIONAL && qty > 0) {
-        const sellValue = Math.min(-delta, currentValue);
-        const sellQty = sellValue >= currentValue * 0.999 ? String(pos.qty)
-          : fmtQty(qty * (sellValue / currentValue));
-        if (Number(sellQty) > 0) await placeOrderSafe({ symbol, side: 'sell', qty: sellQty });
-      }
-    } catch (err) { log('symbol_error', { symbol, message: err.message }); }
-  }
-
-  // Fill-count safety: the race gate needs >= 10 window fills. The staged
-  // basket build normally clears it on day one; if by the Dec 29 session
-  // the count is still short, run small SPY round trips (lowest volatility
-  // equity exposure) until it is safe.
-  if (!DRY_RUN && sess.ny.date >= '2026-12-29' && state.ordersPlaced < 12
-      && drawdown > -0.01) {
-    const pos = positions.get('SPY');
-    if (pos && Number(pos.qty) > 0 && (targets['SPY'] || 0) === 0) {
-      await placeOrderSafe({ symbol: 'SPY', side: 'sell', qty: String(pos.qty) });
-    } else if (!pos) {
-      await placeOrderSafe({ symbol: 'SPY', side: 'buy', notional: '2500.00' });
-    }
+      await placeOrderSafe({ symbol, side: 'buy', notional: notional.toFixed(2) });
+      buyingPower -= notional; // conservative local estimate until next cycle
+    } catch (err) { log('buy_error', { symbol, message: err.message }); }
   }
   saveState(state);
 }
 
 async function main() {
   log('start', { commit8: COMMIT8, poll_sec: POLL_SEC, dry: DRY_RUN,
-                 universe: Object.keys(UNIVERSE) });
+                 sleeves: SLEEVES.map((s) => s.signal) });
   while (true) {
     try { await cycle(); }
     catch (err) { log('cycle_error', { message: err.message }); }
